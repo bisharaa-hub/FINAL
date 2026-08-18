@@ -1,0 +1,196 @@
+#include <WiFi.h>
+#include <esp_now.h>
+#include <WebServer.h>
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+#include <pgmspace.h>
+
+const char* ssid = "RunwayGuidance";
+const char* password = "yourpassword123";
+WebServer server(80);
+
+#define SCREEN_WIDTH 128
+#define SCREEN_HEIGHT 64
+#define OLED_SDA 21
+#define OLED_SCL 22
+#define OLED_RESET -1
+Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
+
+#define TRIG_PIN 5
+#define ECHO_PIN 18
+float distanceCM=-1;
+
+typedef struct { char node[10]; } struct_message;
+struct_message incomingData;
+volatile int leftRSSI=-100,rightRSSI=-100;
+volatile bool leftReceived=false,rightReceived=false;
+int difference=0;
+String position="WAITING",guidance="WAITING";
+
+const char INDEX_HTML[] PROGMEM = R"WEBEND(
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1.0">
+<title>Runway Alignment Guidance System | Real ESP32</title>
+<style>
+:root{--bg:#06101c;--panel:#0c1b2e;--panel2:#10243b;--border:#23415f;--text:#edf5ff;--muted:#8da6c1;--green:#25e39a;--red:#ff5570;--amber:#ffbf47;--blue:#45a3ff;--cyan:#39d8ff}
+*{box-sizing:border-box}body{margin:0;background:radial-gradient(circle at 15% 0%,rgba(69,163,255,.14),transparent 30%),radial-gradient(circle at 90% 10%,rgba(37,227,154,.10),transparent 28%),var(--bg);color:var(--text);font-family:Arial,Helvetica,sans-serif}
+header{padding:20px 26px;border-bottom:1px solid var(--border);background:rgba(6,16,28,.94);position:sticky;top:0;z-index:20;backdrop-filter:blur(10px)}.hdr{display:flex;justify-content:space-between;align-items:center;gap:20px}.brand{display:flex;align-items:center;gap:14px}.logo{width:48px;height:48px;border:2px solid var(--cyan);border-radius:12px;display:flex;align-items:center;justify-content:center;font-weight:800;color:var(--cyan)}h1{font-size:22px;margin:0}.sub{font-size:12px;color:var(--muted);margin-top:4px}.status{display:flex;align-items:center;gap:8px;color:var(--green);font-size:13px}.dot{width:9px;height:9px;border-radius:50%;background:var(--green);box-shadow:0 0 12px var(--green)}
+.container{max-width:1600px;margin:auto;padding:20px}.toolbar{display:grid;grid-template-columns:repeat(5,1fr);gap:10px;margin-bottom:15px}.tool{background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:10px}.tool label{display:block;color:var(--muted);font-size:9px;text-transform:uppercase;letter-spacing:1px;margin-bottom:6px}.tool select{width:100%;background:#091626;color:var(--text);border:1px solid var(--border);border-radius:7px;padding:8px}.pill{display:inline-flex;align-items:center;gap:7px;padding:6px 9px;border-radius:18px;border:1px solid rgba(37,227,154,.3);background:rgba(37,227,154,.07);color:var(--green);font-size:10px}
+.grid{display:grid;grid-template-columns:repeat(12,1fr);gap:14px}.card{background:linear-gradient(145deg,var(--panel),#081525);border:1px solid var(--border);border-radius:13px;padding:16px;box-shadow:0 8px 24px rgba(0,0,0,.16)}.title{font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:1.2px;margin-bottom:12px}.overview{grid-column:span 3}.big{font-size:30px;font-weight:800;margin:4px 0}.small{font-size:11px;color:var(--muted)}.green{color:var(--green)}.blue{color:var(--blue)}.red{color:var(--red)}.amber{color:var(--amber)}.cyan{color:var(--cyan)}
+.geometry{grid-column:span 8}.decision{grid-column:span 4}.runway{height:540px;position:relative;border-radius:12px;overflow:hidden;background:linear-gradient(180deg,#0a1623,#050d16)}.surface{position:absolute;left:23%;width:54%;top:0;height:100%;background:linear-gradient(90deg,#1a2c3f,#21394f,#1a2c3f);border-left:2px solid #5b728a;border-right:2px solid #5b728a}.surface:before,.surface:after{content:"";position:absolute;top:0;bottom:0;width:2px;background:rgba(255,255,255,.08)}.surface:before{left:12%}.surface:after{right:12%}.centerline{position:absolute;left:50%;top:0;width:4px;height:100%;transform:translateX(-50%);background:repeating-linear-gradient(to bottom,#fff 0,#fff 25px,transparent 25px,transparent 48px)}.node{position:absolute;bottom:10%;width:18px;height:18px;border-radius:50%;transform:translateX(-50%);z-index:4}.nl{left:38%;background:var(--blue);box-shadow:0 0 18px var(--blue)}.nc{left:50%;background:var(--green);box-shadow:0 0 18px var(--green)}.nr{left:62%;background:var(--red);box-shadow:0 0 18px var(--red)}.aircraft{position:absolute;width:34px;height:34px;border-radius:50%;background:var(--amber);box-shadow:0 0 28px var(--amber);transform:translate(-50%,-50%);z-index:6;transition:left .5s,top .5s}.aircraft:after{content:"✈";position:absolute;left:50%;top:50%;transform:translate(-50%,-55%);color:#07111f;font-size:19px}.label{position:absolute;bottom:5%;font-size:9px;color:var(--muted);z-index:5}.labL{left:30%}.labC{left:46%}.labR{left:57%}.geoTop{position:absolute;top:12px;left:12px;right:12px;display:flex;justify-content:space-between;gap:10px;z-index:8}.geoBadge{background:rgba(4,12,20,.82);border:1px solid var(--border);padding:8px 10px;border-radius:8px;font-size:11px}.centerBand{position:absolute;left:41%;right:41%;top:0;height:100%;background:rgba(37,227,154,.035);pointer-events:none}
+.decisionBox{min-height:540px;display:flex;flex-direction:column;align-items:center;justify-content:center}.indicator{width:240px;height:240px;border:2px solid var(--border);border-radius:50%;position:relative;background:radial-gradient(circle,#102b43 0%,#0b1a2c 65%,#07111f 100%);display:flex;align-items:center;justify-content:center}.indicator:before,.indicator:after{content:"";position:absolute;background:rgba(255,255,255,.15)}.indicator:before{width:2px;height:205px}.indicator:after{height:2px;width:205px}.marker{position:absolute;width:26px;height:26px;border-radius:50%;background:var(--green);box-shadow:0 0 26px var(--green);z-index:2;transition:left .5s;left:50%;top:50%;transform:translate(-50%,-50%)}.decisionText{font-size:24px;font-weight:800;margin-top:18px;text-align:center}.guide{font-size:13px;color:var(--muted);margin-top:6px;text-align:center}
+.nodes{grid-column:span 12;display:grid;grid-template-columns:repeat(3,1fr);gap:14px}.nodeCard{position:relative}.nodeCard:before{content:"";position:absolute;left:0;top:0;width:4px;height:100%;background:var(--blue)}.nodeCard.center:before{background:var(--green)}.nodeCard.right:before{background:var(--red)}.nodeHead{display:flex;justify-content:space-between}.online{font-size:10px;color:var(--green)}.rssi{font-size:35px;font-weight:800;margin:15px 0 5px}.bar{height:7px;background:#07111f;border-radius:20px;overflow:hidden}.fill{height:100%;background:linear-gradient(90deg,var(--red),var(--amber),var(--green));transition:width .3s}.stats{display:grid;grid-template-columns:repeat(2,1fr);gap:8px;margin-top:12px}.stat{background:rgba(255,255,255,.025);border-radius:7px;padding:8px}.sl{font-size:9px;color:var(--muted)}.sv{font-size:13px;font-weight:700;margin-top:3px}
+.chart{grid-column:span 8}.finger{grid-column:span 4}.angles{grid-column:span 4}.logs{grid-column:span 8}.agreement{grid-column:span 4}.canvas{width:100%;height:300px;display:block}.fingerGrid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}.fp{background:#071320;border-radius:8px;padding:14px;text-align:center}.fpLabel{font-size:9px;color:var(--muted)}.fpVal{font-size:20px;font-weight:800;margin-top:5px}.angleGrid{display:grid;grid-template-columns:repeat(2,1fr);gap:8px}.angle{background:#071320;border-radius:8px;padding:12px}.angleName{font-size:9px;color:var(--muted)}.angleVal{font-size:23px;font-weight:800;margin-top:4px}.log{height:300px;overflow:auto;font-family:Consolas,monospace;font-size:11px}.row{display:grid;grid-template-columns:75px 75px 1fr 55px;gap:8px;padding:7px 4px;border-bottom:1px solid rgba(255,255,255,.05)}.agreementScore{text-align:center;font-size:46px;font-weight:800;margin:22px 0}.progress{height:10px;background:#07111f;border-radius:20px;overflow:hidden}.progressFill{height:100%;background:var(--green);transition:.3s}.api{grid-column:span 12;font-family:Consolas,monospace;font-size:11px;color:var(--muted);background:#071320;border:1px solid var(--border);padding:10px;border-radius:9px}
+footer{padding:20px;text-align:center;color:#66809d;font-size:11px}
+@media(max-width:1050px){.toolbar{grid-template-columns:repeat(2,1fr)}.overview,.geometry,.decision,.chart,.finger,.angles,.logs,.agreement{grid-column:span 12}.nodes{grid-template-columns:1fr}.runway,.decisionBox{min-height:450px;height:450px}}
+@media(max-width:600px){.toolbar{grid-template-columns:1fr}.container{padding:10px}.row{grid-template-columns:65px 65px 1fr}.row div:last-child{display:none}}
+</style>
+</head>
+<body>
+<header><div class="hdr"><div class="brand"><div class="logo">ILS</div><div><h1>Runway Alignment Guidance System</h1><div class="sub">3 Real ESP32 Nodes • Real RSSI • HC-SR04 • Direct Center Gateway</div></div></div><div class="status" id="sys"><span class="dot"></span><span id="sysText">CONNECTING</span></div></div></header>
+<div class="container">
+<div class="toolbar">
+<div class="tool"><label>Meridian Reference</label><select id="meridian"><option value="0">000° / North</option><option value="90">090° / East</option><option value="180">180° / South</option><option value="270">270° / West</option></select></div>
+<div class="tool"><label>Runway Alignment</label><select id="alignFilter"><option value="all">ALL</option><option value="CENTER">ON CENTERLINE</option><option value="LEFT">LEFT</option><option value="RIGHT">RIGHT</option></select></div>
+<div class="tool"><label>RSSI Fingerprinting</label><select id="rssiFilter"><option value="all">ALL</option><option value="strong">STRONG &gt; -55 dBm</option><option value="medium">MEDIUM -55 to -70</option><option value="weak">WEAK &lt; -70</option></select></div>
+<div class="tool"><label>Update</label><select id="rate"><option value="500">500 ms</option><option value="1000" selected>1 sec</option><option value="2000">2 sec</option></select></div>
+<div class="tool"><label>Mode</label><span class="pill">● REAL ESP32 — SIMULATION OFF</span></div>
+</div>
+<div class="grid">
+<div class="card overview"><div class="title">Final Alignment</div><div id="ovPos" class="big green">WAITING</div><div class="small">CENTER ESP32 decision</div><br><div class="small">Guidance</div><div id="ovGuide" class="big">WAITING</div></div>
+<div class="card overview"><div class="title">RSSI Differential</div><div id="ovDiff" class="big amber">-- dB</div><div class="small">LEFT − RIGHT</div><br><div class="small">3-node mean</div><div id="ovAvg" class="big cyan">-- dBm</div></div>
+<div class="card overview"><div class="title">Approach Range</div><div id="ovDist" class="big amber">-- cm</div><div class="small">Real HC-SR04 distance</div><br><div class="small">Estimated localizer angle</div><div id="ovAngle" class="big">--°</div></div>
+<div class="card overview"><div class="title">Network</div><div id="ovNodes" class="big green">0 / 3</div><div class="small">Real node data available</div><br><div class="small">Last update</div><div id="ovTime" class="big">--:--</div></div>
+
+<div class="card geometry"><div class="title">RUNWAY NODE GEOMETRY — PRIMARY DISPLAY <span class="pill" style="float:right">● LIVE</span></div><div class="runway"><div class="surface"></div><div class="centerBand"></div><div class="centerline"></div><div class="node nl"></div><div class="node nc"></div><div class="node nr"></div><div id="mapAircraft" class="aircraft" style="left:50%;top:25%"></div><div class="geoTop"><div class="geoBadge">POSITION: <b id="geoPos">WAITING</b></div><div class="geoBadge">GUIDANCE: <b id="geoGuide">WAITING</b></div><div class="geoBadge">DISTANCE: <b id="geoDist">-- cm</b></div></div><div class="label labL">LEFT</div><div class="label labC">CENTER</div><div class="label labR">RIGHT</div></div></div>
+
+<div class="card decision"><div class="title">Final Alignment Decision</div><div class="decisionBox"><div class="indicator"><div id="marker" class="marker"></div></div><div id="decision" class="decisionText green">WAITING</div><div id="decisionSub" class="guide">Waiting for real LEFT and RIGHT RSSI</div></div></div>
+
+<div class="nodes">
+<div class="card nodeCard"><div class="nodeHead"><b>LEFT NODE</b><span id="leftOn" class="online">● WAITING</span></div><div class="small">ESP32-L • RSSI received by CENTER</div><div id="leftR" class="rssi blue">-- dBm</div><div class="bar"><div id="leftBar" class="fill" style="width:0%"></div></div><div class="stats"><div class="stat"><div class="sl">RSSI</div><div id="leftS" class="sv">-- dBm</div></div><div class="stat"><div class="sl">STATUS</div><div id="leftStatus" class="sv">WAITING</div></div><div class="stat"><div class="sl">CHANNEL</div><div class="sv">11</div></div><div class="stat"><div class="sl">ROLE</div><div class="sv">RUNWAY LEFT</div></div></div></div>
+<div class="card nodeCard center"><div class="nodeHead"><b>CENTER NODE</b><span id="centerOn" class="online">● WAITING</span></div><div class="small">ESP32-C • Gateway + decision + sensors</div><div id="centerR" class="rssi green">-- dBm</div><div class="bar"><div id="centerBar" class="fill" style="width:0%"></div></div><div class="stats"><div class="stat"><div class="sl">RSSI</div><div id="centerS" class="sv">-- dBm</div></div><div class="stat"><div class="sl">DISTANCE</div><div id="centerD" class="sv">-- cm</div></div><div class="stat"><div class="sl">IP</div><div id="centerIP" class="sv">--</div></div><div class="stat"><div class="sl">GUIDANCE</div><div id="centerG" class="sv">WAITING</div></div></div></div>
+<div class="card nodeCard right"><div class="nodeHead"><b>RIGHT NODE</b><span id="rightOn" class="online">● WAITING</span></div><div class="small">ESP32-R • RSSI received by CENTER</div><div id="rightR" class="rssi red">-- dBm</div><div class="bar"><div id="rightBar" class="fill" style="width:0%"></div></div><div class="stats"><div class="stat"><div class="sl">RSSI</div><div id="rightS" class="sv">-- dBm</div></div><div class="stat"><div class="sl">STATUS</div><div id="rightStatus" class="sv">WAITING</div></div><div class="stat"><div class="sl">CHANNEL</div><div class="sv">11</div></div><div class="stat"><div class="sl">ROLE</div><div class="sv">RUNWAY RIGHT</div></div></div></div>
+</div>
+
+<div class="card chart"><div class="title">REAL RSSI FINGERPRINT GRAPH <span class="pill" style="float:right">● LIVE</span></div><canvas id="chart" class="canvas"></canvas></div>
+<div class="card finger"><div class="title">RSSI Fingerprinting</div><div class="fingerGrid"><div class="fp"><div class="fpLabel">LEFT</div><div id="fpL" class="fpVal blue">--</div><div class="fpLabel">dBm</div></div><div class="fp"><div class="fpLabel">CENTER</div><div id="fpC" class="fpVal green">--</div><div class="fpLabel">dBm</div></div><div class="fp"><div class="fpLabel">RIGHT</div><div id="fpR" class="fpVal red">--</div><div class="fpLabel">dBm</div></div></div><br><div class="small">Pattern</div><div id="pattern" class="fpVal">WAITING</div><br><div class="small">L − R differential</div><div id="fpDiff" class="fpVal amber">-- dB</div></div>
+<div class="card angles"><div class="title">Guidance Angles</div><div class="angleGrid"><div class="angle"><div class="angleName">LOCALIZER ANGLE</div><div id="aLocal" class="angleVal green">--°</div></div><div class="angle"><div class="angleName">LATERAL ERROR</div><div id="aLat" class="angleVal">--°</div></div><div class="angle"><div class="angleName">RUNWAY HEADING</div><div id="aHead" class="angleVal blue">000°</div></div><div class="angle"><div class="angleName">MERIDIAN OFFSET</div><div id="aMer" class="angleVal amber">000°</div></div></div><br><div class="small">Estimated angle uses the measured L−R RSSI difference; it is a project visualization, not a calibrated aviation ILS angle.</div></div>
+<div class="card logs"><div class="title">Live System Log</div><div id="logs" class="log"></div></div>
+<div class="card agreement"><div class="title">3-Node Decision Agreement</div><div id="score" class="agreementScore green">--%</div><div class="progress"><div id="prog" class="progressFill" style="width:0%"></div></div><br><div class="small">Derived from real node RSSI values received by CENTER.</div><br><b id="agreeText">WAITING FOR REAL DATA</b></div>
+<div class="api">REAL API: <span id="api">http://10.193.246.25/api/status</span></div>
+</div></div>
+<footer>Runway Alignment Guidance System • 3 ESP32 Network Nodes • Real RSSI Fingerprinting • HC-SR04 • Direct CENTER Web Gateway</footer>
+<script>
+const API='/api/status';let timer=null;const hist=[];const s={l:null,c:null,r:null,diff:null,pos:'WAITING',guide:'WAITING',dist:null,ip:''};const cvs=document.getElementById('chart'),ctx=cvs.getContext('2d');
+const $=id=>document.getElementById(id);const num=x=>Number.isFinite(x);const now=()=>new Date().toLocaleTimeString();
+function log(n,m,st='LIVE'){const row=document.createElement('div');row.className='row';row.innerHTML=`<div>${now()}</div><div>${n}</div><div>${String(m).replace(/[<>&]/g,c=>({'<':'&lt;','>':'&gt;','&':'&amp;'}[c]))}</div><div>${st}</div>`;$('logs').prepend(row);while($('logs').children.length>50)$('logs').lastChild.remove()}
+function pct(v){return num(v)?Math.max(0,Math.min(100,((v+100)/70)*100)):0}
+function angle(){return num(s.diff)?Math.max(-10,Math.min(10,s.diff*.35)):null}
+function score(){if(!num(s.l)||!num(s.r))return 0;let d=Math.abs(s.l-s.r);return d<=1?100:d<=3?95:d<=5?90:d<=10?80:d<=15?70:55}
+function ui(){const l=num(s.l),c=num(s.c),r=num(s.r),a=angle();
+if(l){$('leftR').textContent=Math.round(s.l)+' dBm';$('leftS').textContent=Math.round(s.l)+' dBm';$('fpL').textContent=Math.round(s.l);$('leftBar').style.width=pct(s.l)+'%'}
+if(c){$('centerR').textContent=Math.round(s.c)+' dBm';$('centerS').textContent=Math.round(s.c)+' dBm';$('fpC').textContent=Math.round(s.c);$('centerBar').style.width=pct(s.c)+'%'}
+if(r){$('rightR').textContent=Math.round(s.r)+' dBm';$('rightS').textContent=Math.round(s.r)+' dBm';$('fpR').textContent=Math.round(s.r);$('rightBar').style.width=pct(s.r)+'%'}
+$('ovPos').textContent=s.pos;$('ovGuide').textContent=s.guide;$('geoPos').textContent=s.pos;$('geoGuide').textContent=s.guide;$('centerG').textContent=s.guide;$('centerIP').textContent=s.ip||'--';
+if(num(s.dist)){$('ovDist').textContent=s.dist.toFixed(1)+' cm';$('centerD').textContent=s.dist.toFixed(1)+' cm';$('geoDist').textContent=s.dist.toFixed(1)+' cm'}
+if(num(s.diff)){$('ovDiff').textContent=(s.diff>0?'+':'')+s.diff.toFixed(1)+' dB';$('fpDiff').textContent=(s.diff>0?'+':'')+s.diff.toFixed(1)+' dB'}
+if(l&&c&&r)$('ovAvg').textContent=Math.round((s.l+s.c+s.r)/3)+' dBm';
+$('ovTime').textContent=now();$('ovNodes').textContent=[l,c,r].filter(Boolean).length+' / 3';
+if(a!==null){$('ovAngle').textContent=Math.abs(a).toFixed(1)+'°';$('aLocal').textContent=(a>=0?'+':'')+a.toFixed(1)+'°';$('aLat').textContent=Math.abs(a).toFixed(1)+'°'}$('aHead').textContent=String(Number($('meridian').value)).padStart(3,'0')+'°';$('aMer').textContent='000°';
+$('leftOn').textContent=l?'● ONLINE':'● WAITING';$('rightOn').textContent=r?'● ONLINE':'● WAITING';$('centerOn').textContent=c?'● ONLINE':'● WAITING';$('leftStatus').textContent=l?'RECEIVED':'WAITING';$('rightStatus').textContent=r?'RECEIVED':'WAITING';
+let max=c?Math.max(s.l??-999,s.c,s.r??-999):-999;let pat='WAITING';if(l&&r){pat=l>r?'LEFT DOMINANT':'RIGHT DOMINANT';if(c&&max===s.c)pat='CENTER DOMINANT'}$('pattern').textContent=pat;
+let sc=score();$('score').textContent=sc+'%';$('prog').style.width=sc+'%';$('agreeText').textContent=l&&r?(s.pos==='CENTER'?'CENTERLINE CONFIRMED':s.guide):'WAITING FOR REAL DATA';
+let left=50;if(s.pos==='LEFT')left=42;if(s.pos==='RIGHT')left=58;$('mapAircraft').style.left=left+'%';$('marker').style.left=left+'%';let top=25;if(num(s.dist))top=Math.max(8,Math.min(82,82-s.dist*.45));$('mapAircraft').style.top=top+'%';
+$('decision').textContent=s.pos;$('decisionSub').textContent=s.guide||'WAITING';
+const isCenter=s.pos==='CENTER';$('decision').className='decisionText '+(isCenter?'green':s.pos==='LEFT'?'blue':s.pos==='RIGHT'?'red':'amber');
+}
+function hist(){if(num(s.l)&&num(s.c)&&num(s.r)){hist.push({l:s.l,c:s.c,r:s.r});if(hist.length>90)hist.shift()}}
+function resize(){let r=cvs.getBoundingClientRect(),d=window.devicePixelRatio||1;cvs.width=Math.max(300,r.width*d);cvs.height=Math.max(200,r.height*d);ctx.setTransform(d,0,0,d,0,0);draw()}
+function draw(){let r=cvs.getBoundingClientRect(),w=r.width,h=r.height;ctx.clearRect(0,0,w,h);ctx.strokeStyle='rgba(255,255,255,.07)';ctx.lineWidth=1;for(let y=0;y<=h;y+=40){ctx.beginPath();ctx.moveTo(0,y);ctx.lineTo(w,y);ctx.stroke()}for(let x=0;x<=w;x+=60){ctx.beginPath();ctx.moveTo(x,0);ctx.lineTo(x,h);ctx.stroke()}if(hist.length<2)return;const mn=-100,mx=-20;const p=(k,col)=>{ctx.beginPath();ctx.strokeStyle=col;ctx.lineWidth=2;hist.forEach((it,i)=>{let x=i/(hist.length-1)*w,y=h-((it[k]-mn)/(mx-mn))*h;i?ctx.lineTo(x,y):ctx.moveTo(x,y)});ctx.stroke()};p('l','#45a3ff');p('c','#25e39a');p('r','#ff5570');ctx.fillStyle='#8da6c1';ctx.font='10px Arial';ctx.fillText('-20 dBm',5,12);ctx.fillText('-60 dBm',5,h/2);ctx.fillText('-100 dBm',5,h-5)}
+async function poll(){try{const res=await fetch(API+'?t='+Date.now(),{cache:'no-store'});if(!res.ok)throw new Error('HTTP '+res.status);const d=await res.json();s.l=Number(d.leftRSSI);s.c=Number(d.centerRSSI);s.r=Number(d.rightRSSI);s.diff=Number(d.difference);s.pos=String(d.position||'WAITING').toUpperCase();s.guide=String(d.guidance||'WAITING').toUpperCase();s.dist=Number(d.distance);s.ip=d.ip||location.host;document.getElementById('sys').style.color='var(--green)';$('sysText').textContent='ESP32 LIVE';hist();ui();draw();if(num(s.l)&&num(s.r))log('CENTER',`L=${Math.round(s.l)} | C=${Math.round(s.c)} | R=${Math.round(s.r)} dBm | ${s.guide}`)}catch(e){document.getElementById('sys').style.color='var(--red)';$('sysText').textContent='ESP32 OFFLINE';log('SYSTEM','API unavailable: '+e.message,'ERROR')}}
+function start(){if(timer)clearInterval(timer);timer=setInterval(poll,Number($('rate').value));poll()}
+$('rate').addEventListener('change',start);$('meridian').addEventListener('change',ui);window.addEventListener('resize',resize);resize();log('SYSTEM','Direct real-data dashboard initialized — simulation disabled','READY');start();
+</script>
+</body></html>
+)WEBEND";
+
+void OnDataRecv(const esp_now_recv_info_t* info,const uint8_t* incomingBytes,int len) {
+  if(len!=sizeof(struct_message)) return;
+  memcpy(&incomingData,incomingBytes,sizeof(incomingData));
+  int rssi=info->rx_ctrl->rssi;
+  if(strcmp(incomingData.node,"LEFT")==0){leftRSSI=rssi;leftReceived=true;}
+  else if(strcmp(incomingData.node,"RIGHT")==0){rightRSSI=rssi;rightReceived=true;}
+}
+
+float readDistance() {
+  digitalWrite(TRIG_PIN,LOW); delayMicroseconds(2);
+  digitalWrite(TRIG_PIN,HIGH); delayMicroseconds(10);
+  digitalWrite(TRIG_PIN,LOW);
+  long duration=pulseIn(ECHO_PIN,HIGH,30000);
+  if(duration==0) return -1;
+  return duration*0.0343f/2.0f;
+}
+
+void calculateAlignment() {
+  if(!leftReceived || !rightReceived){position="WAITING";guidance="WAITING";return;}
+  difference=leftRSSI-rightRSSI;
+  int ad=abs(difference);
+  if(ad<=3){position="CENTER";guidance="ALIGNED";}
+  else if(difference>0){position="LEFT";guidance="MOVE RIGHT";}
+  else{position="RIGHT";guidance="MOVE LEFT";}
+}
+
+void updateOLED() {
+  if(!display.width()) return;
+  display.clearDisplay(); display.setTextColor(SSD1306_WHITE); display.setTextSize(1);
+  display.setCursor(0,0); display.println("RUNWAY GUIDANCE"); display.drawLine(0,10,127,10,SSD1306_WHITE);
+  display.setCursor(0,14); display.print("L:");display.print(leftRSSI);display.print(" R:");display.print(rightRSSI);
+  display.setCursor(0,25); display.print("C:");display.print(WiFi.RSSI());display.print(" dBm");
+  display.setCursor(65,25); display.print(position);
+  display.setCursor(0,36); display.print("D:");display.print(difference);display.print(" dB");
+  display.setCursor(0,47); display.print("DIST:"); if(distanceCM<0) display.print("--"); else {display.print(distanceCM,1);display.print("cm");}
+  display.setCursor(0,57); display.print(guidance); display.display();
+}
+
+void handleStatus() {
+  calculateAlignment();
+  String json="{";
+  json += "\"node\":\"CENTER\",";
+  json += "\"leftRSSI\":"+String(leftRSSI)+",";
+  json += "\"rightRSSI\":"+String(rightRSSI)+",";
+  json += "\"centerRSSI\":"+String(WiFi.RSSI())+",";
+  json += "\"difference\":"+String(difference)+",";
+  json += "\"position\":\""+position+"\",";
+  json += "\"guidance\":\""+guidance+"\",";
+  json += "\"distance\":"+String(distanceCM,1)+",";
+  json += "\"ip\":\""+WiFi.localIP().toString()+"\"";
+  json += "}";
+  server.send(200,"application/json",json);
+}
+
+void handleRoot(){server.send_P(200,"text/html; charset=utf-8",INDEX_HTML);}
+
+void setup(){
+  Serial.begin(115200); delay(1000);
+  Wire.begin(OLED_SDA,OLED_SCL);
+  if(display.begin(SSD1306_SWITCHCAPVCC,0x3C)){display.clearDisplay();display.setTextColor(SSD1306_WHITE);display.setTextSize(1);display.setCursor(0,0);display.println("RUNWAY GUIDANCE");display.println();display.println("CENTER ESP32");display.display();}
+  pinMode(TRIG_PIN,OUTPUT); pinMode(ECHO_PIN,INPUT); digitalWrite(TRIG_PIN,LOW);
+  WiFi.mode(WIFI_STA); WiFi.setSleep(false); WiFi.begin(ssid,password);
+  Serial.print("Connecting"); int attempts=0; while(WiFi.status()!=WL_CONNECTED && attempts<60){Serial.print('.');delay(500);attempts++;} Serial.println();
+  if(WiFi.status()!=WL_CONNECTED){Serial.println("WIFI FAILED");return;}
+  Serial.println("WIFI CONNECTED"); Serial.print("CENTER MAC: ");Serial.println(WiFi.macAddress()); Serial.print("CHANNEL: ");Serial.println(WiFi.channel()); Serial.print("CENTER IP: ");Serial.println(WiFi.localIP());
+  if(esp_now_init()!=ESP_OK){Serial.println("ESP-NOW INIT FAILED");return;}
+  Serial.println("ESP-NOW INITIALIZED"); esp_now_register_recv_cb(OnDataRecv);
+  server.on("/",HTTP_GET,handleRoot); server.on("/api/status",HTTP_GET,handleStatus); server.begin();
+  Serial.println("WEB SERVER STARTED"); Serial.print("WEBSITE: http://");Serial.print(WiFi.localIP());Serial.println("/");
+}
+
+void loop(){
+  server.handleClient(); calculateAlignment();
+  static unsigned long lastSensor=0; if(millis()-lastSensor>=250){lastSensor=millis();distanceCM=readDistance();updateOLED();}
+  delay(5);
+}
